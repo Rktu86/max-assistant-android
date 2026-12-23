@@ -29,7 +29,11 @@ import java.util.concurrent.TimeUnit
  * Module 1 & 10: Gemini Live WebSocket + REST AI Client.
  *
  * Uses the user's own Gemini API key stored encrypted in PrivacyManager.
- * Never logs the API key or transmits data when cloud AI is disabled.
+ * - Uses current active models (default: `gemini-3.8-flash`, fallback: `gemini-3.5-flash-lite`,
+ *   `gemini-flash-latest`, plus dynamic `/v1beta/models` lookup if HTTP 404 occurs).
+ * - Sends the key via the `x-goog-api-key` header (compatible with both AI Studio
+ *   service-account auth keys and standard keys).
+ * - Never logs the API key or transmits data when cloud AI is disabled.
  */
 class GeminiAiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -39,6 +43,8 @@ class GeminiAiClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private var liveSocket: WebSocket? = null
+    @Volatile
+    private var cachedWorkingModel: String? = null
 
     sealed class AiResult {
         data class Success(val text: String, val model: String) : AiResult()
@@ -47,6 +53,7 @@ class GeminiAiClient(
 
     /**
      * Sends a contextual prompt to Gemini REST API (`generateContent`).
+     * Automatically falls back to newer/available models if a model returns HTTP 404.
      */
     suspend fun generateReply(
         apiKey: String,
@@ -56,10 +63,157 @@ class GeminiAiClient(
         language: MaxLanguage,
         screenContext: String? = null
     ): AiResult = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
             return@withContext AiResult.Error("No Gemini API key configured.")
         }
 
+        val payloadString = buildPayload(userPrompt, history, personality, language, screenContext)
+        val candidates = buildList {
+            cachedWorkingModel?.let { add(it) }
+            add(BuildConfig.GEMINI_REST_MODEL)
+            add("gemini-3.8-flash")
+            add("gemini-3.5-flash-lite")
+            add("gemini-flash-latest")
+        }.distinct()
+
+        var lastError = "Gemini API request failed."
+        for (model in candidates) {
+            when (val attempt = callGenerateContent(cleanKey, model, payloadString)) {
+                is AttemptResult.Success -> {
+                    cachedWorkingModel = model
+                    return@withContext AiResult.Success(attempt.text, model)
+                }
+                is AttemptResult.NotFound -> {
+                    lastError = attempt.message
+                    continue
+                }
+                is AttemptResult.Failure -> {
+                    return@withContext AiResult.Error(attempt.message)
+                }
+            }
+        }
+
+        // Last resort: discover an active generateContent model directly from the API.
+        val discoveredModel = discoverFirstAvailableModel(cleanKey)
+        if (discoveredModel != null && discoveredModel !in candidates) {
+            when (val attempt = callGenerateContent(cleanKey, discoveredModel, payloadString)) {
+                is AttemptResult.Success -> {
+                    cachedWorkingModel = discoveredModel
+                    return@withContext AiResult.Success(attempt.text, discoveredModel)
+                }
+                is AttemptResult.NotFound -> lastError = attempt.message
+                is AttemptResult.Failure -> return@withContext AiResult.Error(attempt.message)
+            }
+        }
+
+        AiResult.Error(lastError)
+    }
+
+    private sealed class AttemptResult {
+        data class Success(val text: String) : AttemptResult()
+        data class NotFound(val message: String) : AttemptResult()
+        data class Failure(val message: String) : AttemptResult()
+    }
+
+    private fun callGenerateContent(
+        apiKey: String,
+        modelId: String,
+        payloadString: String
+    ): AttemptResult {
+        val cleanModel = modelId.removePrefix("models/")
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
+            .post(payloadString.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiMsg = extractApiErrorMessage(body)
+                    return when (response.code) {
+                        404 -> AttemptResult.NotFound(
+                            "Model '$cleanModel' not found (HTTP 404).${formatDetail(apiMsg)}"
+                        )
+                        400, 401, 403 -> AttemptResult.Failure(
+                            "Invalid or unauthorized Gemini API key (HTTP ${response.code}).${formatDetail(apiMsg)}"
+                        )
+                        429 -> AttemptResult.Failure(
+                            "Gemini API rate limit reached (HTTP 429). Try again shortly."
+                        )
+                        else -> AttemptResult.Failure(
+                            "Gemini API returned HTTP ${response.code} for '$cleanModel'.${formatDetail(apiMsg)}"
+                        )
+                    }
+                }
+                val root = json.parseToJsonElement(body).jsonObject
+                val candidateText = root["candidates"]
+                    ?.jsonArray
+                    ?.firstOrNull()
+                    ?.jsonObject
+                    ?.get("content")
+                    ?.jsonObject
+                    ?.get("parts")
+                    ?.jsonArray
+                    ?.firstOrNull()
+                    ?.jsonObject
+                    ?.get("text")
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                    ?.trim()
+
+                if (!candidateText.isNullOrBlank()) {
+                    AttemptResult.Success(candidateText)
+                } else {
+                    AttemptResult.Failure("Gemini returned an empty response.")
+                }
+            }
+        } catch (e: Exception) {
+            AttemptResult.Failure(
+                "Network unavailable or request failed: ${e.localizedMessage ?: "unknown error"}"
+            )
+        }
+    }
+
+    private fun discoverFirstAvailableModel(apiKey: String): String? {
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+            .addHeader("x-goog-api-key", apiKey)
+            .get()
+            .build()
+
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body?.string().orEmpty()
+                val models = json.parseToJsonElement(body).jsonObject["models"]?.jsonArray ?: return null
+                val supported = models.mapNotNull { elem ->
+                    val obj = elem.jsonObject
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val methods = obj["supportedGenerationMethods"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        .orEmpty()
+                    if ("generateContent" in methods) name.removePrefix("models/") else null
+                }
+                // Prefer flash-lite / flash text models first.
+                supported.firstOrNull { "flash" in it && "image" !in it && "tts" !in it && "audio" !in it }
+                    ?: supported.firstOrNull { "gemini" in it && "embedding" !in it }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildPayload(
+        userPrompt: String,
+        history: List<ChatMessage>,
+        personality: PersonalityPreset,
+        language: MaxLanguage,
+        screenContext: String?
+    ): String {
         val systemInstruction = PersonalityEngine.buildSystemPrompt(personality, language)
         val contents = buildJsonArray {
             history.takeLast(8).forEach { msg ->
@@ -114,52 +268,26 @@ class GeminiAiClient(
                 }
             )
         }
+        return payload.toString()
+    }
 
-        val url =
-            "https://generativelanguage.googleapis.com/v1beta/models/${BuildConfig.GEMINI_REST_MODEL}:generateContent?key=$apiKey"
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        return@withContext try {
-            httpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val friendly = when (response.code) {
-                        400, 401, 403 -> "Invalid or unauthorized Gemini API key (HTTP ${response.code})."
-                        429 -> "Gemini API rate limit reached. Try again shortly."
-                        else -> "Gemini API returned HTTP ${response.code}."
-                    }
-                    AiResult.Error(friendly)
-                } else {
-                    val root = json.parseToJsonElement(body).jsonObject
-                    val candidateText = root["candidates"]
-                        ?.jsonArray
-                        ?.firstOrNull()
-                        ?.jsonObject
-                        ?.get("content")
-                        ?.jsonObject
-                        ?.get("parts")
-                        ?.jsonArray
-                        ?.firstOrNull()
-                        ?.jsonObject
-                        ?.get("text")
-                        ?.jsonPrimitive
-                        ?.contentOrNull
-                        ?.trim()
-
-                    if (!candidateText.isNullOrBlank()) {
-                        AiResult.Success(candidateText, BuildConfig.GEMINI_REST_MODEL)
-                    } else {
-                        AiResult.Error("Gemini returned an empty response.")
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            AiResult.Error("Network unavailable or request failed: ${e.localizedMessage ?: "unknown error"}")
+    private fun extractApiErrorMessage(body: String): String {
+        return try {
+            json.parseToJsonElement(body)
+                .jsonObject["error"]
+                ?.jsonObject
+                ?.get("message")
+                ?.jsonPrimitive
+                ?.contentOrNull
+                ?.trim()
+                .orEmpty()
+        } catch (_: Exception) {
+            ""
         }
     }
+
+    private fun formatDetail(detail: String): String =
+        if (detail.isNotBlank()) " $detail" else ""
 
     /**
      * Connects a real-time Gemini Live API bidirectional WebSocket session.
@@ -173,13 +301,14 @@ class GeminiAiClient(
         onClosedOrError: (String) -> Unit
     ) {
         disconnectLiveSession()
-        if (apiKey.isBlank()) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
             onClosedOrError("Add your Gemini API key in Privacy Settings to start Live Voice.")
             return
         }
 
         val wsUrl =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=$apiKey"
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=$cleanKey"
         val request = Request.Builder().url(wsUrl).build()
 
         liveSocket = httpClient.newWebSocket(request, object : WebSocketListener() {

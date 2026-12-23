@@ -14,8 +14,8 @@ android {
         applicationId = "com.max.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -28,12 +28,12 @@ android {
         buildConfigField(
             "String",
             "GEMINI_LIVE_MODEL",
-            "\"models/gemini-2.0-flash-live-001\""
+            "\"models/gemini-flash-latest\""
         )
         buildConfigField(
             "String",
             "GEMINI_REST_MODEL",
-            "\"gemini-2.0-flash\""
+            "\"gemini-3.8-flash\""
         )
     }
 
