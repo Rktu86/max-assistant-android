@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="max_bg_deep">#070812</color>
+    <color name="max_surface">#111326</color>
+    <color name="max_primary_purple">#9B5CFF</color>
+    <color name="max_accent_blue">#38BDF8</color>
+</resources>

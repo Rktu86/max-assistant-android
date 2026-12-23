@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MAX AI Assistant</string>
+    <string name="notification_listener_label">MAX WhatsApp Reader</string>
+    <string name="accessibility_service_label">MAX Screen Vision Assistant</string>
+    <string name="accessibility_service_description">Allows MAX to read visible screen text, summarize articles, identify buttons, and scroll pages when you explicitly ask. Sensitive actions always require your confirmation.</string>
+</resources>

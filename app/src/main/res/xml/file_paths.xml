@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="characters" path="characters/" />
+    <files-path name="live2d_models" path="live2d_models/" />
+    <files-path name="security_captures" path="security_captures/" />
+</paths>
