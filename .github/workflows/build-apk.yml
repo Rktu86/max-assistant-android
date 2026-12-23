@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   build:
@@ -29,13 +30,28 @@ jobs:
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
           fi
 
-      - name: Set up Gradle 8.8
+      - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.8'
+          gradle-version: '8.10.2'
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
+
+      - name: Report build error summary on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== BUILD ERROR SUMMARY ==="
+          TAIL="$(tail -n 120 /tmp/gradle-build.log 2>/dev/null || echo 'No log file')"
+          gh issue create \
+            --title "APK Build Failure (${GITHUB_RUN_ID})" \
+            --body "\`\`\`text
+          ${TAIL}
+          \`\`\`" || true
 
       - name: Run Unit Tests
         run: gradle testDebugUnitTest --no-daemon --stacktrace
